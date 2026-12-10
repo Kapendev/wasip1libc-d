@@ -1404,6 +1404,7 @@ double pow(double x, double y) {
     if (!(fabs(z) < 1000)) return sign * exp(z); // Overflow or underflow anyway.
     auto zLo = mathMulError(y, logHi, z) + y * logLo;
     auto r = exp(z);
+    if (r == 0 || mathIsInf(r)) return sign * r; // Adding to infinity or zero would give NaN (inf * 0).
     return sign * (r + r * zLo);
 }
 
