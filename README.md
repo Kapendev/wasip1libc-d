@@ -30,7 +30,9 @@ To test the Wasm file, serve the folder with:
 - Function `free` is a no-op. The allocator is a growing arena.
 - Functions like `printf` print only the format string.
 - Functions like `atoi` parse nothing and return 0.
-- Every stdio path uses fd 1 (stdout).
+- Files only exist in memory. The page loads them from an optional `index.data` file,
+  which is a list of: path length (`u32`), path, data length (`u32`), data.
+- Up to 16 files can be open at once.
 - Things like `pthread`, `signal`, `env`, `scanf`, `localtime_r` are stubs.
 - Math functions use simple implementations.
 - D `real` is emulated with `double` precision.

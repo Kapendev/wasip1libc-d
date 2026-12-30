@@ -14,28 +14,192 @@ class WebAssemblyExit extends Error {
     }
 }
 
-let decoder = new TextDecoder();
+const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 let memory = null;
 let outBuffer = "";
 
-const wasi_snapshot_preview1 = {
-    fd_write(fd, iovecPtr, iovecLen, nwrittenPtr) {
-        let view = new DataView(memory.buffer);
-        let written = 0;
-        if (fd !== 1 && fd !== 2) { view.setUint32(nwrittenPtr, written, true); return 0; }
+// Files only exist in memory, so changes are lost when the page closes.
+const wasiFiles = new Map();
+const wasiHandles = new Map();
+let wasiNextFd = 4;
 
-        for (let i = 0; i < iovecLen; i += 1) {
-            const ptr = view.getUint32(iovecPtr + i * 8, true);
-            const len = view.getUint32(iovecPtr + i * 8 + 4, true);
-            outBuffer += decoder.decode(new Uint8Array(memory.buffer, ptr, len));
-            written += len;
-        }
+function view() {
+    return new DataView(memory.buffer);
+}
+
+function bytes(ptr, length) {
+    return new Uint8Array(memory.buffer, ptr, length);
+}
+
+function text(ptr, length) {
+    return decoder.decode(bytes(ptr, length));
+}
+
+function wasiPath(path) {
+    const parts = [];
+    for (const part of path.split("/")) {
+        if (part === "..") parts.pop();
+        else if (part !== "" && part !== ".") parts.push(part);
+    }
+    return parts.join("/");
+}
+
+function wasiAddFile(path, data) {
+    wasiFiles.set(wasiPath(path), { data: data, size: data.length });
+}
+
+// The format is a list of: path length, path, data length, data.
+async function wasiLoadFiles(url) {
+    const response = await fetch(url, { cache: "no-cache" });
+    if (!response.ok) return;
+    const data = new Uint8Array(await response.arrayBuffer());
+    const reader = new DataView(data.buffer);
+    let i = 0;
+    const next = () => {
+        const length = reader.getUint32(i, true);
+        i += 4 + length;
+        return data.subarray(i - length, i);
+    };
+    while (i < data.length) {
+        const path = decoder.decode(next());
+        wasiAddFile(path, next().slice());
+    }
+}
+
+function forEachBuffer(iovecPtr, iovecLength, func) {
+    for (let i = 0; i < iovecLength; i += 1) {
+        const ptr = view().getUint32(iovecPtr + i * 8, true);
+        const length = view().getUint32(iovecPtr + i * 8 + 4, true);
+        func(ptr, length);
+    }
+}
+
+const wasi_snapshot_preview1 = {
+    fd_write(fd, iovecPtr, iovecLength, countPtr) {
+        const handle = wasiHandles.get(fd);
+        if (fd !== 1 && fd !== 2 && !handle) return 8;
+        let count = 0;
+        forEachBuffer(iovecPtr, iovecLength, (ptr, length) => {
+            if (handle) {
+                const file = handle.file;
+                if (handle.isAppend) handle.position = file.size;
+                const end = handle.position + length;
+                if (end > file.data.length) {
+                    const data = new Uint8Array(Math.max(end, file.data.length * 2));
+                    data.set(file.data.subarray(0, file.size));
+                    file.data = data;
+                }
+                if (handle.position > file.size) file.data.fill(0, file.size, handle.position);
+                file.data.set(bytes(ptr, length), handle.position);
+                file.size = Math.max(file.size, end);
+                handle.position = end;
+            } else {
+                outBuffer += text(ptr, length);
+            }
+            count += length;
+        });
         if (outBuffer.includes("\n")) {
             const lines = outBuffer.split("\n");
             outBuffer = lines.pop();
             for (const line of lines) console.log(line);
         }
-        view.setUint32(nwrittenPtr, written, true);
+        view().setUint32(countPtr, count, true);
+        return 0;
+    },
+
+    fd_read(fd, iovecPtr, iovecLength, countPtr) {
+        const handle = wasiHandles.get(fd);
+        if (fd !== 0 && !handle) return 8;
+        let count = 0;
+        if (handle) {
+            forEachBuffer(iovecPtr, iovecLength, (ptr, length) => {
+                const end = Math.min(handle.position + length, handle.file.size);
+                if (end <= handle.position) return;
+                bytes(ptr, length).set(handle.file.data.subarray(handle.position, end));
+                count += end - handle.position;
+                handle.position = end;
+            });
+        }
+        view().setUint32(countPtr, count, true);
+        return 0;
+    },
+
+    fd_seek(fd, offset, whence, positionPtr) {
+        const handle = wasiHandles.get(fd);
+        if (!handle) return 70;
+        const base = [0, handle.position, handle.file.size][whence];
+        const position = base + Number(offset);
+        if (base === undefined || position < 0) return 28;
+        handle.position = position;
+        view().setBigUint64(positionPtr, BigInt(position), true);
+        return 0;
+    },
+
+    fd_close(fd) {
+        return wasiHandles.delete(fd) ? 0 : 8;
+    },
+
+    path_open(dirFd, dirFlags, pathPtr, pathLength, openFlags, rights, inheritingRights, fdFlags, fdPtr) {
+        const path = wasiPath(text(pathPtr, pathLength));
+        let file = wasiFiles.get(path);
+        if (!file) {
+            if (!(openFlags & 1)) return 44;
+            file = { data: new Uint8Array(0), size: 0 };
+            wasiFiles.set(path, file);
+        } else if (openFlags & 4) {
+            return 20;
+        }
+        if (openFlags & 8) file.size = 0;
+        wasiHandles.set(wasiNextFd, { file: file, position: 0, isAppend: (fdFlags & 1) !== 0 });
+        view().setUint32(fdPtr, wasiNextFd, true);
+        wasiNextFd += 1;
+        return 0;
+    },
+
+    // There is one preopened directory with the file descriptor 3.
+    fd_prestat_get(fd, prestatPtr) {
+        if (fd !== 3) return 8;
+        view().setUint32(prestatPtr, 0, true);
+        view().setUint32(prestatPtr + 4, 1, true);
+        return 0;
+    },
+
+    fd_prestat_dir_name(fd, pathPtr, pathLength) {
+        if (fd !== 3) return 8;
+        bytes(pathPtr, pathLength).set(encoder.encode("/").subarray(0, pathLength));
+        return 0;
+    },
+
+    fd_fdstat_get(fd, statPtr) {
+        bytes(statPtr, 24).fill(0);
+        view().setUint8(statPtr, fd === 3 ? 3 : (fd < 3 ? 2 : 4));
+        view().setBigUint64(statPtr + 8, 0xFFFFFFFFn, true);
+        view().setBigUint64(statPtr + 16, 0xFFFFFFFFn, true);
+        return 0;
+    },
+
+    fd_fdstat_set_flags() {
+        return 0;
+    },
+
+    environ_sizes_get(countPtr, sizePtr) {
+        view().setUint32(countPtr, 0, true);
+        view().setUint32(sizePtr, 0, true);
+        return 0;
+    },
+
+    environ_get() {
+        return 0;
+    },
+
+    args_sizes_get(countPtr, sizePtr) {
+        view().setUint32(countPtr, 0, true);
+        view().setUint32(sizePtr, 0, true);
+        return 0;
+    },
+
+    args_get() {
         return 0;
     },
 
@@ -44,15 +208,13 @@ const wasi_snapshot_preview1 = {
     },
 
     clock_res_get(clockId, resPtr) {
-        let view = new DataView(memory.buffer);
-        view.setBigUint64(resPtr, 1000000n, true);
+        view().setBigUint64(resPtr, 1000000n, true);
         return 0;
     },
 
     clock_time_get(clockId, precision, timePtr) {
-        let view = new DataView(memory.buffer);
-        let nanos = (clockId === 1) ? BigInt(Math.round(performance.now() * 1e6)) : BigInt(Date.now()) * 1000000n;
-        view.setBigUint64(timePtr, nanos, true);
+        const nanos = (clockId === 1) ? BigInt(Math.round(performance.now() * 1e6)) : BigInt(Date.now()) * 1000000n;
+        view().setBigUint64(timePtr, nanos, true);
         return 0;
     },
 };
@@ -82,7 +244,8 @@ function runWebAssemblyEntryPoint(func) {
 }
 
 (async () => {
-    const resource = await fetch("index.wasm");
+    await wasiLoadFiles("index.data");
+    const resource = await fetch("index.wasm", { cache: "no-cache" });
     const { instance } = await WebAssembly.instantiate(await resource.arrayBuffer(), { wasi_snapshot_preview1 });
     const startFunc  = instance.exports._start;
     const updateFunc = instance.exports._update;
